@@ -22,7 +22,10 @@ export const options = {
     },
   },
   thresholds: {
-    "http_req_failed{expected_response:true}": ["rate<0.01"], // 5xx 거의 0
+    // 429는 responseCallback으로 "기대된 응답"이라, 필터 없는 http_req_failed가
+    // 곧 5xx/네트워크 오류 비율이다. {expected_response:true} 필터를 걸면 성공 샘플만
+    // 골라져 rate가 항상 0이 되므로(실패 샘플은 전부 false 태그) 걸면 안 된다.
+    http_req_failed: ["rate<0.01"], // 5xx 거의 0
     // 한 사용자 폭주이므로 상당수가 429여야 정상(Rate Limiter가 일하고 있다는 증거)
   },
 };

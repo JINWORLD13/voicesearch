@@ -31,8 +31,15 @@ export const options = {
   thresholds: {
     // 서버가 죽지 않고 429로 "안전하게" 거부하는지가 핵심.
     // 5xx(서버 에러)는 거의 없어야 하고, 통과한 요청의 p95는 상한 안이어야 한다.
-    "http_req_failed{expected_response:true}": ["rate<0.05"],
-    http_req_duration: ["p(95)<20000"], // mock 지연 기준. 실제 Gemini면 조정
+    //
+    // 주의: http_req_failed에 {expected_response:true} 필터를 걸면 안 된다.
+    // 실패 샘플(값 1)은 전부 expected_response:false 태그라, true 필터는 성공 샘플만
+    // 골라 rate가 항상 0 — 임계가 아무것도 검증하지 않는다. 429는 이미 responseCallback으로
+    // "기대된 응답"이라 필터 없는 http_req_failed가 곧 5xx/네트워크 오류 비율이다.
+    http_req_failed: ["rate<0.05"],
+    // 지연은 반대로 필터가 필요하다. 429 거부는 수 ms라 전체 p95를 끌어내려
+    // "통과한 요청이 느려지는" 문제를 가린다. 기대된 응답(200·429 포함)만 잰다.
+    "http_req_duration{expected_response:true}": ["p(95)<20000"], // mock 지연 기준. 실제 Gemini면 조정
   },
 };
 
