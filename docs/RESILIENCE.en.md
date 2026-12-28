@@ -56,16 +56,18 @@ Implementation and rationale
 Hand-rolled ([server/src/resilience/rateLimiter.ts](../server/src/resilience/rateLimiter.ts)).
 Tokens are not refilled by timers; on each request the bucket refills by
 "elapsed time since last refill × refill rate" (lazy computation), avoiding one
-timer per IP. The key prefers X-Forwarded-For (the real IP behind a proxy).
+timer per IP. The key is the client IP
+([server/src/clientIp.ts](../server/src/clientIp.ts)).
 Voice (/api/voice) shares the same per-IP bucket as search — otherwise repeated
 voice calls alone could drain the monthly ElevenLabs quota (the semaphore caps
 concurrency, not volume).
 
-Known limitation: X-Forwarded-For is a client-controllable header, so hitting
-the server directly with fake IPs can bypass the per-IP limit (this is exactly
-how the load tool simulates many virtual users). In production you would set
-Express's `trust proxy` to the number of trusted hops and use `req.ip`. As a
-single demo server, I chose the simpler path.
+Originally the key was the first X-Forwarded-For value, which the client can write
+itself, so changing one header bypassed the limit (four requests with four fake values
+were counted as four users on the live demo). Now the server uses CF-Connecting-IP,
+written by Cloudflare in front of Render, and elsewhere trusts X-Forwarded-For only for
+the number of hops given in TRUST_PROXY. Only load tests (MOCK_LLM) use the header to
+create virtual users.
 
 Results (measured)
 With capacity 5 and refill 2/s, 12 rapid-fire requests from one IP → the first 7

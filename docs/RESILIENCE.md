@@ -52,14 +52,13 @@
 직접 구현했음([server/src/resilience/rateLimiter.ts](../server/src/resilience/rateLimiter.ts)).
 타이머로 토큰을 채우지 않고, 요청이 올 때 "마지막 채운 시각~지금" 사이 흐른 시간만큼
 계산해서 채움(지연 계산). 타이머를 IP마다 돌리는 낭비를 없앰. 키는
-X-Forwarded-For(프록시 뒤 실제 IP) 우선. 검색뿐 아니라 음성(/api/voice)도 같은
+접속자 IP([server/src/clientIp.ts](../server/src/clientIp.ts)). 검색뿐 아니라 음성(/api/voice)도 같은
 버킷을 씀 — 음성을 빼면 반복 호출만으로 ElevenLabs 월 무료 한도를 고갈시킬 수 있음.
 
-알려진 한계: X-Forwarded-For는 클라이언트가 직접 조작할 수 있는 헤더라, 프록시를
-거치지 않고 서버를 바로 때리면 가짜 IP로 rate limit을 우회할 수 있음(부하 테스트가
-가상 사용자를 만드는 방법이 정확히 이것임). 실무에선 Express의 `trust proxy`로
-신뢰할 프록시 홉 수를 지정하고 `req.ip`를 쓰는 게 정석임. 단일 데모 서버라
-지금은 단순한 쪽을 택했음.
+처음엔 X-Forwarded-For의 첫 값을 그대로 키로 썼는데, 클라이언트가 직접 적을 수 있는
+값이라 헤더만 바꾸면 제한을 우회할 수 있었음(배포판에서 헤더를 바꿔 4번 보내니 4명으로 셈).
+지금은 Render에서는 앞단 Cloudflare가 써주는 CF-Connecting-IP를, 그 밖에서는 TRUST_PROXY에
+적은 홉 수만큼만 X-Forwarded-For를 믿음. 부하 테스트(MOCK_LLM)에서만 헤더로 가상 사용자를 만듦.
 
 결과 (실측)
 capacity 5, refill 2/s에서 한 IP로 12연발 → 처음 7건 통과(버스트 + 그사이 회복),

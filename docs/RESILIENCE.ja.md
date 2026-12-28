@@ -53,15 +53,15 @@
 自作した([server/src/resilience/rateLimiter.ts](../server/src/resilience/rateLimiter.ts))。
 タイマーでトークンを補充するのではなく、リクエストが来たときに「最後に補充した時刻〜今」の
 経過時間ぶんだけ計算して補充する(遅延計算)。IPごとにタイマーを回す無駄をなくす。キーは
-X-Forwarded-For(プロキシ背後の実IP)を優先。検索だけでなく音声(/api/voice)も同じ
+接続元IP([server/src/clientIp.ts](../server/src/clientIp.ts))。検索だけでなく音声(/api/voice)も同じ
 バケットを使う — 音声を外すと、繰り返し呼び出すだけでElevenLabsの月間無料枠を
 使い果たせてしまう。
 
-既知の限界: X-Forwarded-Forはクライアントが自分で書き換えられるヘッダーなので、
-プロキシを経由せずサーバーを直接叩けば偽のIPでrate limitを回避できる(負荷テストが
-仮想ユーザーを作る方法がまさにこれだ)。実務ではExpressの `trust proxy` で信頼する
-プロキシのホップ数を指定し、`req.ip` を使うのが定石。単一のデモサーバーなので、
-今は単純な方を選んだ。
+当初はX-Forwarded-Forの先頭の値をそのままキーにしていたが、クライアントが自分で書ける値なので、
+ヘッダーを変えるだけで制限を回避できた(公開版でヘッダーを変えて4回送ると4人と数えられた)。
+今はRenderでは手前のCloudflareが書き込むCF-Connecting-IPを使い、それ以外ではTRUST_PROXYに
+書いたホップ数の分だけX-Forwarded-Forを信頼する。ヘッダーで仮想ユーザーを作れるのは
+負荷テスト(MOCK_LLM)のときだけだ。
 
 結果 (実測)
 capacity 5、refill 2/s で1つのIPから12連発 → 最初の7件が通過(バースト + その間の回復)、

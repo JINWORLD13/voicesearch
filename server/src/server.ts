@@ -8,6 +8,7 @@ import voiceRouter from "./routes/voice.js";
 import { metrics } from "./metrics.js";
 import { guardMetrics, resetGuards } from "./guards.js";
 import { RateLimiter } from "./resilience/rateLimiter.js";
+import { clientIp } from "./clientIp.js";
 import { runtimeConfig, patchConfig } from "./runtimeConfig.js";
 import { logger } from "./logger.js";
 import { eventLog } from "./eventLog.js";
@@ -27,21 +28,15 @@ app.use(express.json({ limit: "16kb" }));
 app.get("/api/health", (_req, res) => res.json({ ok: true, uptime: process.uptime() }));
 
 // Rate Limiter: 방어의 최앞단. 사용자(IP)별 Token Bucket으로 폭주를 429로 거부한다.
-// 키는 X-Forwarded-For(프록시 뒤 실제 IP) 우선, 없으면 소켓 IP. 부하 도구는
-// 이 헤더로 가상 사용자 N명을 시뮬레이션한다.
+// 키를 정하는 규칙은 clientIp.ts에 있다(클라이언트가 써넣은 헤더는 믿지 않는다).
 const rateLimiter = new RateLimiter(
   () => runtimeConfig.rateLimitCapacity,
   () => runtimeConfig.rateLimitRefillPerSec
 );
 
-function clientKey(req: express.Request): string {
-  const fwd = (req.headers["x-forwarded-for"] as string | undefined)?.split(",")[0]?.trim();
-  return fwd || req.socket.remoteAddress || "unknown";
-}
-
 function rateLimit(req: express.Request, res: express.Response, next: express.NextFunction) {
   metrics.inc("ingress.total"); // rate limit 통과 전 총 유입
-  if (runtimeConfig.rateLimitEnabled && !rateLimiter.allow(clientKey(req))) {
+  if (runtimeConfig.rateLimitEnabled && !rateLimiter.allow(clientIp(req.headers, req.socket.remoteAddress))) {
     // 503(서버 에러)이 아니라 429(요청 과다)로 준다. 서버는 멀쩡하고 "네가 너무 많이
     // 보냈다"는 뜻이라, 클라이언트가 백오프 후 재시도하면 되는 정상 신호다.
     metrics.inc("ingress.rateLimited");
