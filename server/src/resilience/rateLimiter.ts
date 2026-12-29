@@ -27,7 +27,9 @@ export class TokenBucket {
 
   private refill(): void {
     const now = Date.now();
-    const elapsedSec = (now - this.lastRefill) / 1000;
+    // 시계는 뒤로 갈 수 있다(NTP 보정, VM 일시 정지 후 재동기화). 음수를 그대로 쓰면
+    // 토큰이 깎여서, 아무 요청도 안 한 사용자가 시계 보정 한 번으로 429를 받는다.
+    const elapsedSec = Math.max(0, now - this.lastRefill) / 1000;
     // 흐른 시간 × 초당 회복량 만큼 채우되, 최대 capacity를 넘지 않는다
     this.tokens = Math.min(this.capacity, this.tokens + elapsedSec * this.refillPerSec);
     this.lastRefill = now;

@@ -1,3 +1,5 @@
+import { createSseParser } from "./sse.ts";
+
 export type Source = {
   index: number;
   title: string;
@@ -13,12 +15,16 @@ export type SearchEvent =
   | { type: "error"; message: string };
 
 // SSE 응답을 읽어서 이벤트 단위로 콜백에 넘긴다.
-// EventSource는 POST를 못 보내서 fetch로 직접 파싱한다.
-export async function streamSearch(question: string, onEvent: (e: SearchEvent) => void) {
+// EventSource는 POST를 못 보내서 fetch로 직접 읽는다(조각을 이벤트로 자르는 일은 sse.ts).
+//
+// signal로 검색을 그만둘 수 있다. 연결을 끊으면 서버가 그걸 알아채고 대기열에서 빠지거나
+// 진행 중인 외부 AI 호출까지 취소한다(server의 routes/search.ts) — 화면만 멈추는 게 아니다.
+export async function streamSearch(question: string, onEvent: (e: SearchEvent) => void, signal?: AbortSignal) {
   const res = await fetch("/api/search", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ question }),
+    signal,
   });
   if (!res.ok || !res.body) {
     const data = await res.json().catch(() => ({}));
@@ -26,24 +32,16 @@ export async function streamSearch(question: string, onEvent: (e: SearchEvent) =
   }
 
   const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
+  const parser = createSseParser();
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
-    buffer += decoder.decode(value, { stream: true });
 
-    // 이벤트는 빈 줄(\n\n)로 구분된다. 마지막 조각은 아직 미완성일 수 있어 남겨둔다.
-    const parts = buffer.split("\n\n");
-    buffer = parts.pop() ?? "";
-
-    for (const part of parts) {
-      const line = part.trim();
-      if (!line.startsWith("data:")) continue;
+    for (const data of parser.push(value)) {
       let event: SearchEvent;
       try {
-        event = JSON.parse(line.slice(5));
+        event = JSON.parse(data);
       } catch {
         continue; // 깨진 조각 하나 때문에 뒤따르는 delta/done까지 잃지 않는다
       }
@@ -74,16 +72,16 @@ export type RuntimeConfig = {
   degradation: string;
 };
 
-export async function fetchMetrics(): Promise<Metrics> {
-  const res = await fetch("/api/metrics");
+export async function fetchMetrics(signal?: AbortSignal): Promise<Metrics> {
+  const res = await fetch("/api/metrics", { signal });
   if (!res.ok) throw new Error("메트릭을 불러오지 못했습니다.");
   return res.json();
 }
 
 export type LogEvent = { ts: number; type: string; message: string };
 
-export async function fetchEvents(): Promise<LogEvent[]> {
-  const res = await fetch("/api/events");
+export async function fetchEvents(signal?: AbortSignal): Promise<LogEvent[]> {
+  const res = await fetch("/api/events", { signal });
   if (!res.ok) throw new Error("이벤트 로그를 불러오지 못했습니다.");
   return res.json();
 }
@@ -139,13 +137,16 @@ export async function resetAll(): Promise<void> {
 // 부하 발사: 브라우저에서 동시에 여러 검색을 쏜다.
 // sameUser=true면 한 IP(X-Forwarded-For 고정)로 몰아 rate limit 429를 유발하고,
 // false면 가상 IP를 흩뿌려 처리량/서킷을 관찰한다. SSE 본문은 취소해 부하만 준다.
+// 브라우저는 한 서버에 동시에 6개까지만 연결하므로(HTTP/1.1), 본문을 끝까지 읽으면 80명이
+// 아니라 6명씩 줄지어 온다. 그래서 바로 끊되, X-Load-Probe로 "끊어도 처리는 계속해 달라"고
+// 알린다. 서버는 이 표시를 가짜 LLM 모드에서만 받아들인다.
 export async function fireLoad(count: number, sameUser: boolean): Promise<void> {
   await Promise.all(
     Array.from({ length: count }, (_, i) => {
       const ip = sameUser ? "9.9.9.9" : `10.0.${Math.floor(i / 256) % 256}.${i % 256}`;
       return fetch("/api/search", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Forwarded-For": ip },
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": ip, "X-Load-Probe": "1" },
         body: JSON.stringify({ question: `부하 질문 ${i % 20}` }),
       })
         .then((r) => r.body?.cancel())

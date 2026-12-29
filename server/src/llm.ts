@@ -15,6 +15,11 @@ import { openMockLlmStream } from "./mockLlm.js";
 // 자리가 곧바로 반납되고 스트림 도중의 실패가 서킷에 성공으로 기록되기 때문이다.
 // 재시도는 여는 것에만 걸린다. 일단 토큰이 흐르기 시작하면 다시 부를 수 없다 —
 // 이미 화면에 나간 답 위에 중복으로 붙기 때문(자세한 근거는 guard.ts의 callStream).
+//
+// signal은 이 답을 기다리는 HTTP 요청의 수명이다(routes/search.ts가 만든다). guard에 넘기면
+// 대기열·재시도·응답 대기 어디서든 호출을 끝내고, guard가 다시 SDK에 넘겨주는 신호(s)로
+// 실제 HTTP 요청까지 끊는다. 두 신호를 구분하는 이유: s는 사용자가 떠났을 때뿐 아니라
+// guard가 타임아웃으로 포기했을 때도 켜진다.
 
 function buildPrompt(question: string, sources: SearchResult[]) {
   const sourceBlock = sources
@@ -40,35 +45,43 @@ ${sourceBlock}
 질문: ${question}`;
 }
 
-async function* streamGemini(prompt: string) {
+async function* streamGemini(prompt: string, signal?: AbortSignal) {
   // 부하 테스트 모드: 실제 SDK 대신 mock 스트림을 guard로 감싼다(같은 지점에서 개입)
   if (process.env.MOCK_LLM) {
-    for await (const chunk of geminiGuard.callStream(() => openMockLlmStream(false))) {
+    for await (const chunk of geminiGuard.callStream((s) => openMockLlmStream(false, s), signal)) {
       if (chunk.text) yield chunk.text;
     }
     return;
   }
   const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-  const stream = geminiGuard.callStream(() =>
-    ai.models.generateContentStream({
-      model: process.env.GEMINI_MODEL || "gemini-3.6-flash",
-      contents: prompt,
-    })
+  const stream = geminiGuard.callStream(
+    (s) =>
+      ai.models.generateContentStream({
+        model: process.env.GEMINI_MODEL || "gemini-3.6-flash",
+        contents: prompt,
+        config: { abortSignal: s },
+      }),
+    signal
   );
   for await (const chunk of stream) {
     if (chunk.text) yield chunk.text;
   }
 }
 
-async function* streamOpenAI(prompt: string) {
+async function* streamOpenAI(prompt: string, signal?: AbortSignal) {
   // 키가 없으면 생성자부터 던지므로 실제 쓸 때만 만든다
   const openai = new OpenAI();
-  const stream = openaiGuard.callStream(() =>
-    openai.chat.completions.create({
-      model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-      messages: [{ role: "user", content: prompt }],
-      stream: true,
-    })
+  const stream = openaiGuard.callStream(
+    (s) =>
+      openai.chat.completions.create(
+        {
+          model: process.env.OPENAI_MODEL || "gpt-4o-mini",
+          messages: [{ role: "user", content: prompt }],
+          stream: true,
+        },
+        { signal: s }
+      ),
+    signal
   );
   for await (const chunk of stream) {
     const text = chunk.choices[0]?.delta?.content;
@@ -76,9 +89,9 @@ async function* streamOpenAI(prompt: string) {
   }
 }
 
-export function streamAnswer(question: string, sources: SearchResult[]) {
+export function streamAnswer(question: string, sources: SearchResult[], signal?: AbortSignal) {
   const prompt = buildPrompt(question, sources);
-  return process.env.LLM_PROVIDER === "openai" ? streamOpenAI(prompt) : streamGemini(prompt);
+  return process.env.LLM_PROVIDER === "openai" ? streamOpenAI(prompt, signal) : streamGemini(prompt, signal);
 }
 
 export type GroundedEvent =
@@ -89,10 +102,10 @@ export type GroundedEvent =
 // 켜서 검색과 생성을 한 번의 호출로 처리한다. 어떤 페이지를 참고했는지는
 // 스트리밍 중간중간 groundingMetadata로 오기 때문에, 모아뒀다가 마지막에
 // sources 이벤트 하나로 내보낸다.
-export async function* streamGroundedAnswer(question: string): AsyncGenerator<GroundedEvent> {
+export async function* streamGroundedAnswer(question: string, signal?: AbortSignal): AsyncGenerator<GroundedEvent> {
   // 부하 테스트 모드: mock 스트림을 guard로 감싸 동일하게 처리한다
   if (process.env.MOCK_LLM) {
-    const stream = geminiGuard.callStream(() => openMockLlmStream(true));
+    const stream = geminiGuard.callStream((s) => openMockLlmStream(true, s), signal);
     const seen = new Map<string, { title: string; url: string }>();
     for await (const chunk of stream) {
       if (chunk.text) yield { kind: "text", text: chunk.text };
@@ -119,12 +132,14 @@ export async function* streamGroundedAnswer(question: string): AsyncGenerator<Gr
 
 질문: ${question}`;
 
-  const stream = geminiGuard.callStream(() =>
-    ai.models.generateContentStream({
-      model: process.env.GEMINI_MODEL || "gemini-3.6-flash",
-      contents: prompt,
-      config: { tools: [{ googleSearch: {} }] },
-    })
+  const stream = geminiGuard.callStream(
+    (s) =>
+      ai.models.generateContentStream({
+        model: process.env.GEMINI_MODEL || "gemini-3.6-flash",
+        contents: prompt,
+        config: { tools: [{ googleSearch: {} }], abortSignal: s },
+      }),
+    signal
   );
 
   const seen = new Map<string, { title: string; url: string }>();

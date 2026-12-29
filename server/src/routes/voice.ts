@@ -1,8 +1,10 @@
 import { Router } from "express";
 import axios from "axios";
 import { elevenLabsGuard } from "../guards.js";
+import { AbortedError, statusOf } from "../resilience/index.js";
 import { runtimeConfig } from "../runtimeConfig.js";
 import { metrics } from "../metrics.js";
+import { logger } from "../logger.js";
 
 const router = Router();
 
@@ -41,22 +43,40 @@ router.post("/", async (req, res) => {
   const speakable = text.replace(/\s*\[\d+\]/g, "").slice(0, MAX_TTS_LENGTH);
   const voiceId = process.env.ELEVENLABS_VOICE_ID || DEFAULT_VOICE_ID;
 
+  // 프론트는 사용자가 "정지"를 누르거나 새 검색을 시작하면 이 요청을 끊는다(App.tsx).
+  // 그 신호를 여기서 이어받아 음성 합성 호출도 끝낸다. 음성 합성은 동시 4개뿐이라,
+  // 버려진 요청이 자리를 쥐고 있으면 다음 사람의 "읽어주기"가 그만큼 밀린다.
+  const abort = new AbortController();
+  res.on("close", () => {
+    if (!res.writableEnded) abort.abort();
+  });
+
   try {
-    const { data } = await elevenLabsGuard.call(() =>
-      axios.post(
-        `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`,
-        { text: speakable, model_id: "eleven_multilingual_v2" },
-        {
-          headers: { "xi-api-key": process.env.ELEVENLABS_API_KEY },
-          responseType: "arraybuffer",
-          timeout: 30000,
-        }
-      )
+    const { data } = await elevenLabsGuard.call(
+      (s) =>
+        axios.post(
+          `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`,
+          { text: speakable, model_id: "eleven_multilingual_v2" },
+          {
+            headers: { "xi-api-key": process.env.ELEVENLABS_API_KEY },
+            responseType: "arraybuffer",
+            timeout: 30000,
+            signal: s,
+          }
+        ),
+      abort.signal
     );
+    metrics.inc("voice.success");
     res.set("Content-Type", "audio/mpeg").send(Buffer.from(data));
   } catch (e) {
-    const status = (e as { response?: { status?: number } })?.response?.status;
-    console.error("voice error:", status ?? "", e instanceof Error ? e.message : e);
+    // 받을 사람이 없다. 응답을 쓰지 않고 끝낸다(에러로도 세지 않는다).
+    if (e instanceof AbortedError) {
+      metrics.inc("voice.aborted");
+      return;
+    }
+    metrics.inc("voice.error");
+    // axios 에러를 통째로 남기지 않는다 — config.headers에 API 키가 들어 있다.
+    logger.warn({ event: "voice.error", status: statusOf(e), err: e instanceof Error ? e.message : String(e) });
     // 키 오류든 한도 초과든 프론트 입장에선 폴백하면 되는 상황이라 503 하나로 보낸다
     res.status(503).json({ error: "음성 생성에 실패했습니다." });
   }

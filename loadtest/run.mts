@@ -9,9 +9,9 @@
 //   예: npx tsx loadtest/run.mts 100 500
 // 서버는 MOCK_LLM=1로 띄워야 실제 LLM 없이 서버 계층만 측정된다.
 
-// SSE 파싱은 서버와 같은 순수 함수를 그대로 쓴다(테스트도 그쪽에 있음).
+// SSE 파싱은 프론트와 같은 파서를 그대로 쓴다(테스트도 그쪽에 있음).
 // 파서를 여기서 또 만들면 잘림 처리 같은 미묘한 로직이 갈라진다.
-import { parseSSEBuffer } from "../server/src/sse.js";
+import { createSseParser } from "../web/src/sse.ts";
 
 const BASE = process.env.LOADTEST_BASE || "http://localhost:3001";
 const CONCURRENCY = Number(process.argv[2] || 100);
@@ -36,17 +36,14 @@ async function oneRequest(question: string): Promise<Result> {
     if (!res.ok || !res.body) return { ok: false, ms: Date.now() - started, outcome: "error" };
 
     const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
+    const parser = createSseParser();
     let outcome: Outcome = "error";
 
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const parsed = parseSSEBuffer(buffer);
-      buffer = parsed.rest;
-      for (const ev of parsed.events as Array<{ type?: string; cached?: boolean }>) {
+      for (const data of parser.push(value)) {
+        const ev = JSON.parse(data) as { type?: string; cached?: boolean };
         if (ev.type === "done") outcome = ev.cached ? "cached" : "success";
         else if (ev.type === "error") outcome = "error";
       }

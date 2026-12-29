@@ -109,9 +109,25 @@ reject`의 4단계로 내려가는데, 음성 합성을 가장 먼저 포기하�
 대신 백오프 대기 중에도 슬롯은 놓지 않음(곧 이어질 생성 5~7초가 슬롯의 주된 사용처라
 놓았다 다시 잡는 이득이 없고, 그 틈에 다른 호출이 끼어들면 상한을 넘기 때문).
 
+끝까지 붙들고 있으려면 "끝나지 않는 스트림"도 끝내야 함. 조각 하나하나를 기다리는 시간에
+상한을 걸어(기본 30초), 연결은 살아 있는데 토큰이 멎은 스트림이 슬롯을 영영 쥐고 있지
+못하게 했음. 전체 시간이 아니라 조각 사이에 걸어서, 길지만 잘 흐르는 답은 끊지 않음.
+
+### 취소가 끝까지 내려간다
+
+사용자가 탭을 닫거나 "중지"를 누르면 AbortSignal 하나가 라우트 → 보호막 → SDK까지
+내려감. 대기열에 서 있었으면 줄에서 빠지고, 백오프 중이었으면 재시도를 포기하고, 응답을
+기다리던 중이었으면 연결을 끊고 슬롯을 그 자리에서 반납함. 신호가 없으면 떠난 사람의
+요청이 대기열에 남아, 차례가 왔을 때 받을 사람 없는 LLM 호출을 실제로 시작함 — 느려서
+새로고침을 연타할수록 진짜 사용자의 자리가 줄어드는 구조임.
+
+취소는 서킷의 실패로 세지 않음. 외부 API가 아픈 게 아니라 사용자가 마음을 바꾼 것이라,
+세면 탭을 닫는 사람이 많다는 이유로 회로가 열림.
+
 ```
 call()       서킷 → 재시도 → 세마포어 → 타임아웃          (바깥에서 안쪽 순)
 callStream() 서킷 → 세마포어 → 재시도 → 타임아웃 → 스트림을 다 쓸 때까지 슬롯 유지
+             (조각마다 대기 상한, 취소 신호는 네 겹 어디서든 즉시 반응)
 ```
 
 ### 부하 테스트 실측
@@ -202,7 +218,10 @@ npx tsx loadtest/run.mts 50 200
 ```
 server/
   src/
-    server.ts        Express 앱, Rate Limiter(검색·음성), 메트릭/주입 엔드포인트(ADMIN_TOKEN 보호)
+    server.ts        진입점: 포트를 열고, 종료 신호를 받아 정리
+    app.ts           Express 앱 조립: Rate Limiter(검색·음성), 메트릭/주입 엔드포인트(ADMIN_TOKEN 보호)
+    app.test.ts      실제 HTTP로 도는 통합 테스트 (취소·429·관리 API·에러 형식)
+    shutdown.ts      진행 중인 응답을 끝내고 연결을 비우는 절차 (+ 테스트)
     exa.ts           Exa 웹 검색 (exaGuard로 감쌈)
     llm.ts           Gemini/OpenAI 스트리밍 생성, 내장 검색(grounding) 경로
     guards.ts        외부 API별 보호막(서킷+재시도+세마포어+타임아웃) 설정
@@ -210,16 +229,17 @@ server/
     mockLlm.ts       부하 테스트용 가짜 LLM (느리고 확률적 실패)
     logger.ts        pino 구조화 로깅
     metrics.ts       인메모리 메트릭 (p50/p95/p99, 카운터)
-    sse.ts           SSE 파싱 순수 함수 (+ 테스트)
     resilience/
-      timeout.ts, semaphore.ts, cache.ts, circuitBreaker.ts,
+      timeout.ts, abort.ts, semaphore.ts, cache.ts, circuitBreaker.ts,
       rateLimiter.ts, guard.ts   (각 .test.ts 포함)
     routes/
       search.ts      Rate Limit → 캐시 → 경로 선택 → SSE, 로깅/메트릭/저하
       voice.ts       ElevenLabs TTS 프록시 (저하 시 포기)
 web/
   src/
-    api.ts           fetch + SSE 파싱, 메트릭/주입/부하 발사
+    api.ts           fetch 호출, 메트릭/주입/부하 발사
+    sse.ts           SSE 파서 (조각 경계·CRLF·잘린 한글 처리, loadtest도 사용, + 테스트)
+    polling.ts       겹치지 않고, 멎으면 끊고, 탭이 가려지면 쉬는 폴링 (+ 테스트)
     App.tsx          음성 인식, 검색 화면, 재생과 폴백, 탭 전환
     Dashboard.tsx    실시간 메트릭 그래프 + 장애/부하 주입 컨트롤
 loadtest/
@@ -247,6 +267,8 @@ docs/
   확장하려면 Redis로 빼야 함. 모르고 안 넣은 게 아니라 알고서 스코프를 그은 것임.
 - Graceful Degradation이 아직 수동(대시보드 주입)임. 세마포어 큐 길이나 서킷
   상태를 보고 자동으로 레벨을 올리도록 확장할 수 있음.
-- 타임아웃이 reject해도 이미 시작된 외부 호출 자체는 취소되지 않음
-  (AbortController 미적용).
+- 취소는 우리 쪽 연결을 끊는 데까지임. Gemini SDK의 abortSignal은 클라이언트 쪽
+  취소라, 이미 시작된 생성이 제공자 쪽에서 멈추거나 과금되지 않는다는 보장은 없음.
+- 세마포어 대기열에 길이 상한이 없음. 지금은 Rate Limiter가 앞에서 유입을 줄이고 떠난
+  사용자가 줄에서 빠지지만, 많은 사용자가 끝까지 기다리면 대기 시간이 길어짐.
 - 배포는 Render 무료 티어로 완료함(Express가 리액트 빌드 결과물을 같이 서빙).

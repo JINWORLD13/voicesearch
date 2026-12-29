@@ -76,26 +76,34 @@ function scheduleAutoRevert(): void {
   revertTimer.unref();
 }
 
-// 대시보드가 보내는 부분 갱신을 안전 범위로 반영한다
-export function patchConfig(patch: Record<string, unknown>): void {
+// 대시보드가 보내는 부분 갱신을 안전 범위로 반영하고, "실제로 반영한 것"만 돌려준다.
+//
+// 돌려주는 값은 검증을 통과해 설정에 들어간 키와 (범위로 접은 뒤의) 값이다. 호출한 쪽이
+// 이걸 그대로 이벤트 로그에 적는다 — 요청 본문을 적으면 모르는 키, 거절된 값, 임의의
+// 긴 문자열까지 공개 로그에 실리지만, 이 값에는 우리가 아는 이름과 범위 안의 값만 있다.
+export function patchConfig(patch: Record<string, unknown>): Partial<typeof runtimeConfig> {
   scheduleAutoRevert();
+  const applied: Partial<typeof runtimeConfig> = {};
   // 숫자로 못 읽히는 값은 반영하지 않고 기존 값을 유지한다(잘못 보낸 한 번의 요청이
   // 설정을 망가뜨리지 않게). 유효한 값만 안전 범위로 접어서 넣는다.
   const setNum = (key: "mockFailRate" | "mockMinMs" | "mockMaxMs" | "rateLimitCapacity" | "rateLimitRefillPerSec", lo: number, hi: number) => {
     if (!(key in patch)) return;
     const n = toFinite(patch[key]);
-    if (n !== undefined) runtimeConfig[key] = clamp(n, lo, hi);
+    if (n !== undefined) applied[key] = runtimeConfig[key] = clamp(n, lo, hi);
   };
   setNum("mockFailRate", 0, 1);
   setNum("mockMinMs", 0, 60000);
   setNum("mockMaxMs", 0, 60000);
   setNum("rateLimitCapacity", 1, 10000);
   setNum("rateLimitRefillPerSec", 0.1, 10000);
-  if ("rateLimitEnabled" in patch) runtimeConfig.rateLimitEnabled = Boolean(patch.rateLimitEnabled);
+  if ("rateLimitEnabled" in patch) {
+    applied.rateLimitEnabled = runtimeConfig.rateLimitEnabled = Boolean(patch.rateLimitEnabled);
+  }
   if ("degradation" in patch) {
     const levels: DegradationLevel[] = ["none", "no-tts", "cache-only", "reject"];
     if (levels.includes(patch.degradation as DegradationLevel)) {
-      runtimeConfig.degradation = patch.degradation as DegradationLevel;
+      applied.degradation = runtimeConfig.degradation = patch.degradation as DegradationLevel;
     }
   }
+  return applied;
 }

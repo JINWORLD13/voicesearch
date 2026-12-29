@@ -41,3 +41,23 @@ test("유효한 값은 안전 범위 안으로 접어서 반영한다", () => {
   patchConfig({ rateLimitCapacity: "12" }); // 숫자로 읽히는 문자열은 받는다
   assert.equal(runtimeConfig.rateLimitCapacity, 12);
 });
+
+// patchConfig가 돌려주는 값은 그대로 공개 이벤트 로그에 적힌다(app.ts).
+// "요청에 들어 있던 것"이 아니라 "검증을 통과해 반영된 것"만 나와야 한다.
+test("반영한 키와 접은 뒤의 값만 돌려준다", () => {
+  const applied = patchConfig({
+    mockFailRate: 5, // 범위 밖 → 1로 접힘
+    rateLimitCapacity: "abc", // 숫자가 아님 → 반영 안 됨
+    degradation: "모두-죽여", // 모르는 레벨 → 반영 안 됨
+    note: "<script>alert(1)</script>", // 모르는 키 → 무시
+  });
+  assert.deepEqual(applied, { mockFailRate: 1 });
+
+  assert.deepEqual(patchConfig({ degradation: "no-tts", rateLimitEnabled: 0 }), {
+    rateLimitEnabled: false,
+    degradation: "no-tts",
+  });
+  assert.deepEqual(patchConfig({}), {});
+
+  patchConfig({ mockFailRate: 0, degradation: "none", rateLimitEnabled: true }); // 뒷정리
+});

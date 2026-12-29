@@ -100,13 +100,19 @@
   cursor: pointer;
 }
 
-.submit-btn:hover:not(:disabled) {
+.submit-btn:hover {
   background: #115e59;
 }
 
-.submit-btn:disabled {
-  background: #99b8b4;
-  cursor: default;
+/* 검색이 진행되는 동안 같은 자리에 나타나는 "중지" */
+.submit-btn.stop {
+  background: #fff;
+  color: #0f766e;
+  box-shadow: inset 0 0 0 1.5px #0f766e;
+}
+
+.submit-btn.stop:hover {
+  background: #f0fdfa;
 }
 
 .hint {

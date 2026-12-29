@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { requestVoice, streamSearch } from "./api";
 import type { Source } from "./api";
 import Dashboard from "./Dashboard";
@@ -17,6 +17,8 @@ const EXAMPLE_QUESTIONS = [
   "전기차 보조금 올해 어떻게 바뀌었어?",
 ];
 
+const DOUBLE_CLICK_MS = 400;
+
 export default function App() {
   const [view, setView] = useState<"search" | "dashboard">("search");
   const [query, setQuery] = useState("");
@@ -29,8 +31,10 @@ export default function App() {
   const [voiceState, setVoiceState] = useState<VoiceState>("idle");
   const [voiceEngine, setVoiceEngine] = useState<"elevenlabs" | "browser" | null>(null);
 
-  // 음성 인식 콜백 안에서 불려도 안전하게, 검색 중복 실행은 ref로 막는다
-  const busyRef = useRef(false);
+  // 음성 인식 콜백 안에서 불려도 안전하게, 검색 중복 실행은 ref로 막는다.
+  // 진행 중인 검색이 있으면 그 검색을 끊는 스위치가 들어 있다(없으면 null).
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const searchStartedAtRef = useRef(0);
   const recognitionRef = useRef<any>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   // 음성 합성은 몇 초씩 걸린다. 그 사이 사용자가 정지를 누르거나 새 검색을 시작하면,
@@ -42,8 +46,10 @@ export default function App() {
 
   async function search(raw: string) {
     const question = raw.trim();
-    if (!question || busyRef.current) return;
-    busyRef.current = true;
+    if (!question || searchAbortRef.current) return;
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+    searchStartedAtRef.current = Date.now();
 
     stopVoice();
     setQuery(question);
@@ -53,6 +59,7 @@ export default function App() {
     setElapsedMs(null);
     setError(null);
 
+    let received = false; // 답변 글자를 하나라도 받았는가
     try {
       // done/error 없이 스트림이 끝나는 경우(서버 재시작, 프록시 타임아웃 등)를
       // 구분하기 위한 플래그. 없으면 phase가 "answering"에 영영 갇혀 검색 버튼이
@@ -69,6 +76,7 @@ export default function App() {
             // "찾는 중" 표시를 걷고 답변 단계로 넘어간다
             setPhase("answering");
             setAnswer((prev) => prev + event.text);
+            received = true;
             break;
           case "done":
             setElapsedMs(event.elapsedMs);
@@ -81,18 +89,54 @@ export default function App() {
             settled = true;
             break;
         }
-      });
+      }, controller.signal);
       if (!settled) {
         setError("연결이 중간에 끊겼어요. 다시 시도해주세요.");
         setPhase("idle");
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "요청에 실패했습니다.");
-      setPhase("idle");
+      if (controller.signal.aborted) {
+        // 사용자가 직접 멈춘 것이라 오류가 아니다. 이미 받은 답이 있으면 거기까지는
+        // 남겨서 읽거나 들을 수 있게 하고, 없으면 처음 화면으로 돌아간다.
+        setPhase(received ? "done" : "idle");
+      } else {
+        // fetch의 네트워크 실패는 TypeError로 오고 문구가 브라우저마다 다른 영어다
+        // ("Failed to fetch", "Load failed"). 그대로 보여주면 무슨 일인지 알 수 없다.
+        const offline = e instanceof TypeError || !(e instanceof Error);
+        setError(offline ? "서버에 연결하지 못했어요. 잠시 후 다시 시도해주세요." : e.message);
+        setPhase("idle");
+      }
     } finally {
-      busyRef.current = false;
+      searchAbortRef.current = null;
     }
   }
+
+  // 검색을 그만둔다. 연결을 끊으면 서버도 대기열에서 빠지고 외부 AI 호출을 취소한다.
+  function cancelSearch() {
+    // "중지"는 "검색"이 있던 자리에 나타난다. 검색을 빠르게 두 번 누르면 두 번째 클릭이
+    // 방금 시작한 검색을 멈춰 버리므로, 시작 직후의 클릭은 실수로 본다.
+    if (Date.now() - searchStartedAtRef.current < DOUBLE_CLICK_MS) return;
+    searchAbortRef.current?.abort();
+  }
+
+  // 화면이 사라질 때 밖에 걸어 둔 것들을 전부 거둔다. React는 상태만 치워 줄 뿐,
+  // 흐르던 응답·재생 중인 소리·켜진 마이크는 우리가 끄지 않으면 계속 돈다.
+  // 아래 ref들은 DOM 노드가 아니라 "지금 진행 중인 것"을 가리킨다. 정리할 때 필요한 건
+  // 처음 값이 아니라 그 순간의 최신 값이므로, 정리 함수 안에서 .current를 읽는 게 맞다.
+  useEffect(() => {
+    return () => {
+      searchAbortRef.current?.abort();
+      recognitionRef.current?.abort();
+      // oxlint-disable-next-line react-hooks/exhaustive-deps
+      voiceGenRef.current++;
+      voiceAbortRef.current?.abort();
+      if (audioRef.current) {
+        audioRef.current.pause();
+        URL.revokeObjectURL(audioRef.current.src);
+      }
+      speechSynthesis.cancel();
+    };
+  }, []);
 
   function toggleListening() {
     if (listening) {
@@ -146,6 +190,12 @@ export default function App() {
     // 기다리는 동안 정지했거나 새 검색이 시작됐으면 이 응답은 이미 남의 것이다
     if (gen !== voiceGenRef.current) return;
 
+    // 재생이 끝났다는 알림은 늦게 올 수 있다(정지를 누르면 취소 이벤트가 뒤늦게 온다).
+    // 그 사이 다음 재생이 시작됐으면, 옛 알림이 새 재생의 버튼 상태를 되돌리면 안 된다.
+    const settle = () => {
+      if (gen === voiceGenRef.current) setVoiceState("idle");
+    };
+
     if (blob) {
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
@@ -154,7 +204,7 @@ export default function App() {
       // 버튼 상태를 되돌린다. 안 하면 "정지" 상태로 고착되고 URL이 누수된다.
       const cleanup = () => {
         URL.revokeObjectURL(url);
-        setVoiceState("idle");
+        settle();
       };
       audio.onended = cleanup;
       audio.onerror = cleanup;
@@ -166,9 +216,9 @@ export default function App() {
       // 데모가 끊기지 않게 브라우저 내장 음성으로 대신 읽는다.
       const utter = new SpeechSynthesisUtterance(answer.replace(/\s*\[\d+\]/g, ""));
       utter.lang = "ko-KR";
-      utter.onend = () => setVoiceState("idle");
+      utter.onend = settle;
       // onend만 달면 합성이 실패했을 때(음성 없음, 권한 등) 버튼이 "정지"에 고착된다
-      utter.onerror = () => setVoiceState("idle");
+      utter.onerror = settle;
       setVoiceEngine("browser");
       setVoiceState("playing");
       speechSynthesis.speak(utter);
@@ -240,13 +290,16 @@ export default function App() {
             <MicIcon />
           </button>
         )}
-        <button
-          className="submit-btn"
-          type="submit"
-          disabled={phase === "searching" || phase === "answering"}
-        >
-          검색
-        </button>
+        {phase === "searching" || phase === "answering" ? (
+          // 답이 늦어질 때(외부 AI가 느리면 수십 초) 기다리는 것 말고 할 수 있는 일을 준다
+          <button key="stop" className="submit-btn stop" type="button" onClick={cancelSearch}>
+            중지
+          </button>
+        ) : (
+          <button key="submit" className="submit-btn" type="submit">
+            검색
+          </button>
+        )}
       </form>
 
       {!SpeechRecognitionImpl && (

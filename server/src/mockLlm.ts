@@ -7,6 +7,7 @@
 // 실패율/지연은 env로 조절해 여러 시나리오(평온/장애/과부하)를 재현한다.
 
 import { runtimeConfig } from "./runtimeConfig.js";
+import { sleep } from "./resilience/index.js";
 
 export type MockChunk = {
   text?: string;
@@ -15,18 +16,17 @@ export type MockChunk = {
   }>;
 };
 
-function sleep(ms: number) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
 // 스트림을 여는 시점에 지연 + 확률적 실패를 준다. 값을 runtimeConfig에서 읽으므로
 // 대시보드가 실패율/지연을 바꾸면 다음 요청부터 즉시 반영된다("외부 AI 죽이기" 버튼).
 // 실제 generateContentStream도 첫 응답까지 기다렸다 실패할 수 있으므로, 이렇게 해야
 // guard의 타임아웃/재시도/서킷이 실제와 똑같은 지점에서 개입한다.
-export async function openMockLlmStream(withGrounding: boolean): Promise<AsyncGenerator<MockChunk>> {
+//
+// signal도 실제 SDK처럼 받는다. 취소되면 남은 지연을 채우지 않고 바로 끝난다 —
+// 가짜가 취소를 무시하면 "취소하면 외부 호출도 멈춘다"를 부하 테스트로 확인할 수 없다.
+export async function openMockLlmStream(withGrounding: boolean, signal?: AbortSignal): Promise<AsyncGenerator<MockChunk>> {
   const { mockFailRate, mockMinMs, mockMaxMs } = runtimeConfig;
   const latency = mockMinMs + Math.random() * Math.max(0, mockMaxMs - mockMinMs);
-  await sleep(latency);
+  await sleep(latency, signal, "mock LLM");
 
   if (Math.random() < mockFailRate) {
     // status를 붙여야 guard가 재시도/서킷 대상(일시적 오류)으로 인식한다
@@ -39,7 +39,7 @@ export async function openMockLlmStream(withGrounding: boolean): Promise<AsyncGe
     const words = "이것은 부하 테스트용 가짜 답변입니다 외부 API를 격리해 서버 계층만 측정합니다".split(" ");
     for (const w of words) {
       yield { text: w + " " };
-      await sleep(15); // 토큰이 조금씩 흐르는 느낌
+      await sleep(15, signal, "mock LLM"); // 토큰이 조금씩 흐르는 느낌
     }
     if (withGrounding) {
       yield {

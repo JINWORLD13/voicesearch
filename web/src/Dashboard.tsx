@@ -11,6 +11,7 @@ import {
   type RuntimeConfig,
   type LogEvent,
 } from "./api";
+import { startPolling } from "./polling.ts";
 import "./Dashboard.css";
 
 type Point = { p50: number; p95: number; rate: number };
@@ -61,6 +62,8 @@ export default function Dashboard() {
   // 배포 환경에선 관리 기능(주입/리셋)이 ADMIN_TOKEN으로 잠겨 있다.
   // 401/403이 오면 토큰 입력창을 보여주고, 맞는 토큰을 저장하면 다시 열린다.
   const [needToken, setNeedToken] = useState(false);
+  // 버튼을 눌렀는데 서버까지 닿지 못한 경우의 안내(다음 조작이 성공하면 사라진다)
+  const [actionError, setActionError] = useState<string | null>(null);
   const [tokenInput, setTokenInput] = useState("");
   // 슬라이더를 드래그하는 동안의 값은 로컬에만 둔다. 서버 값을 그대로 value로 쓰면
   // onChange마다 POST가 나가고(마우스 이동 속도 = 초당 수십 건), 그때마다 React가
@@ -72,7 +75,11 @@ export default function Dashboard() {
   const prevRef = useRef<{ total: number; t: number } | null>(null);
   // 이벤트 로그는 서버가 과거 기록도 들고 있지만, 대시보드는 새로고침 시점부터의
   // 사건만 보여준다(과거 기록을 다시 불러오지 않음) — 새로고침하면 화면이 깨끗해진다.
-  const sessionStartRef = useRef<number>(Date.now());
+  //
+  // 기준 시각은 브라우저 시계가 아니라 "처음 받은 목록의 가장 최근 사건"으로 잡는다.
+  // 사건의 ts는 서버 시계로 찍히므로 Date.now()와 비교하면 두 시계가 섞인다. 방문자의
+  // 시계가 5분 빠르면 그 5분 동안 일어난 사건이 전부 "과거"로 걸러져 로그가 텅 비어 보인다.
+  const baselineTsRef = useRef<number | null>(null);
   const seenEventsRef = useRef<Map<string, LogEvent>>(new Map());
 
   useEffect(() => {
@@ -83,9 +90,12 @@ export default function Dashboard() {
         if (alive && (e.status === 401 || e.status === 403)) setNeedToken(true);
       });
 
-    const tick = async () => {
-      try {
-        const m = await fetchMetrics();
+    // 겹치지 않게, 응답이 없으면 끊고, 탭이 가려지면 쉬는 폴링(polling.ts).
+    // 실패는 거기서 삼킨다 — 서버가 재시작하는 몇 초 동안은 마지막 값을 그대로 둔다.
+    const stopMetrics = startPolling({
+      intervalMs: 1000,
+      run: async (signal) => {
+        const m = await fetchMetrics(signal);
         if (!alive) return;
         setMetrics(m);
         const total = m.counters["ingress.total"] ?? m.counters["requests.total"] ?? 0;
@@ -97,23 +107,24 @@ export default function Dashboard() {
         }
         prevRef.current = { total, t: now };
         setSeries((s) => [...s.slice(-59), { p50: m.latency.p50, p95: m.latency.p95, rate }]);
-      } catch {
-        /* 서버 재시작 중 등은 조용히 넘긴다 */
-      }
-    };
-    const id = setInterval(tick, 1000);
-    tick();
+      },
+    });
 
     // 이벤트 로그는 자주 안 바뀌니 메트릭보다 느슨하게 돈다.
-    // 서버는 과거 기록도 갖고 있지만, 여기선 이 페이지가 열린 시점(sessionStartRef)
+    // 서버는 과거 기록도 갖고 있지만, 여기선 이 페이지가 열린 시점(baselineTsRef)
     // 이후의 사건만 골라 누적한다 — 그래야 새로고침할 때마다 깨끗하게 시작한다.
-    const tickEvents = async () => {
-      try {
-        const e = await fetchEvents();
+    const stopEvents = startPolling({
+      intervalMs: 3000,
+      run: async (signal) => {
+        const e = await fetchEvents(signal);
         if (!alive) return;
+        if (baselineTsRef.current === null) {
+          baselineTsRef.current = Math.max(0, ...e.map((ev) => ev.ts));
+          return;
+        }
         let changed = false;
         for (const ev of e) {
-          if (ev.ts < sessionStartRef.current) continue;
+          if (ev.ts <= baselineTsRef.current) continue;
           const key = `${ev.ts}:${ev.message}`;
           if (!seenEventsRef.current.has(key)) {
             seenEventsRef.current.set(key, ev);
@@ -129,17 +140,13 @@ export default function Dashboard() {
           seenEventsRef.current = new Map(kept.map((ev) => [`${ev.ts}:${ev.message}`, ev]));
           setEvents(kept);
         }
-      } catch {
-        /* 서버 재시작 중 등은 조용히 넘긴다 */
-      }
-    };
-    const eventsId = setInterval(tickEvents, 3000);
-    tickEvents();
+      },
+    });
 
     return () => {
       alive = false;
-      clearInterval(id);
-      clearInterval(eventsId);
+      stopMetrics();
+      stopEvents();
     };
   }, []);
 
@@ -150,11 +157,19 @@ export default function Dashboard() {
     return status === 401 || status === 403;
   }
 
+  // 관리 요청이 실패했을 때의 공통 처리. 토큰 문제면 입력창을, 그 밖(서버 다운 등)이면
+  // 안내 문구를 보여준다.
+  function reportFailure(e: unknown) {
+    if (isAuthError(e)) setNeedToken(true);
+    else setActionError("서버가 응답하지 않아 적용하지 못했어요. 잠시 후 다시 눌러주세요.");
+  }
+
   async function inject(patch: Partial<RuntimeConfig>) {
     try {
       await injectConfig(patch);
+      setActionError(null);
     } catch (e) {
-      if (isAuthError(e)) setNeedToken(true);
+      reportFailure(e);
       return;
     }
     // 새 설정을 받아올 때까지 기다린다. 기다리지 않으면 슬라이더 초안을 지우는 쪽이
@@ -277,6 +292,12 @@ export default function Dashboard() {
         </form>
       )}
 
+      {actionError && (
+        <p className="error-banner" role="alert">
+          {actionError}
+        </p>
+      )}
+
       {/* 주입 컨트롤 */}
       <div className="controls">
         <div className="control-group">
@@ -378,9 +399,10 @@ export default function Dashboard() {
                   } catch (e) {
                     // 서버가 거부했으면 아무것도 안 지워졌다. 그래프까지 비우면
                     // "초기화된 것처럼" 보여서 상태를 오해하게 된다.
-                    if (isAuthError(e)) setNeedToken(true);
+                    reportFailure(e);
                     return;
                   }
+                  setActionError(null);
                   setSeries([]);
                   prevRef.current = null;
                   try {

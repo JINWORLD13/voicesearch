@@ -117,6 +117,7 @@ never retried at all.
 ```
 call()        circuit → retry → semaphore → timeout   (outermost to innermost)
 callStream()  circuit → semaphore → retry → timeout   (slot held until the stream ends)
+              (each chunk has a wait limit; an abort takes effect at any of the four layers)
 ```
 
 Streaming swaps the middle two on purpose. A `call()` is finished when its
@@ -129,6 +130,24 @@ on screen. In exchange, the slot stays held even while a retry backs off — the
 5–7s generation that follows is what the slot is really for, so releasing and
 re-acquiring it gains nothing, and another call slipping in during that gap
 would push past the cap.
+
+Holding a slot to the end only works if a stream that never ends gets ended.
+Each chunk has its own wait limit (30s by default), so a connection that stays
+open while the tokens stall cannot keep a slot forever. The limit applies between
+chunks, not to the whole answer, so a long answer that keeps flowing is never cut.
+
+### Cancellation goes all the way down
+
+When a user closes the tab or presses "중지" (stop), one AbortSignal travels from
+the route through the guard to the SDK. A request waiting in the queue leaves it,
+one backing off gives up its retry, and one waiting on a response drops the
+connection and returns its slot on the spot. Without that signal, a request whose
+user has left stays in the queue and starts a real LLM call when its turn comes —
+so the more people refresh a slow page, the fewer slots are left for real users.
+
+A cancellation is not counted as a circuit failure. The user changed their mind;
+the external API is fine. Counting it would open the circuit just because many
+people closed their tabs.
 
 ### Measured load-test results
 
@@ -224,7 +243,10 @@ npx tsx loadtest/run.mts 50 200
 ```
 server/
   src/
-    server.ts        Express app, rate limiter (search + voice), metrics/injection endpoints (ADMIN_TOKEN-protected)
+    server.ts        Entry point: opens the port, handles shutdown signals
+    app.ts           Express app assembly: rate limiter (search + voice), metrics/injection endpoints (ADMIN_TOKEN-protected)
+    app.test.ts      Integration tests over real HTTP (cancellation, 429, admin API, error format)
+    shutdown.ts      Finishes in-flight responses and drains connections (+ tests)
     exa.ts           Exa web search (wrapped in exaGuard)
     llm.ts           Gemini/OpenAI streaming generation, built-in search (grounding) path
     guards.ts        Per-external-API protection (circuit + retry + semaphore + timeout)
@@ -232,16 +254,17 @@ server/
     mockLlm.ts       Fake LLM for load testing (slow, probabilistically failing)
     logger.ts        pino structured logging
     metrics.ts       In-memory metrics (p50/p95/p99, counters)
-    sse.ts           Pure SSE-parsing function (+ tests)
     resilience/
-      timeout.ts, semaphore.ts, cache.ts, circuitBreaker.ts,
+      timeout.ts, abort.ts, semaphore.ts, cache.ts, circuitBreaker.ts,
       rateLimiter.ts, guard.ts   (each with its .test.ts)
     routes/
       search.ts      Rate limit → cache → path selection → SSE, logging/metrics/degradation
       voice.ts       ElevenLabs TTS proxy (dropped first under degradation)
 web/
   src/
-    api.ts           fetch + SSE parsing, metrics/injection/load firing
+    api.ts           fetch calls, metrics/injection/load firing
+    sse.ts           SSE parser (chunk boundaries, CRLF, split multibyte; shared with loadtest, + tests)
+    polling.ts       Polling that never overlaps, cuts stalled requests, and pauses in hidden tabs (+ tests)
     App.tsx          Speech recognition, search view, playback and fallback, tab switching
     Dashboard.tsx    Live metric charts + failure/load injection controls
 loadtest/
@@ -274,6 +297,10 @@ docs/
 - Graceful degradation is still manual (injected from the dashboard). It could be
   extended to raise its own level based on semaphore queue length or circuit
   state.
-- A timeout rejects, but the external call that already started is not actually
-  cancelled (no AbortController yet).
+- Cancellation reaches as far as our side of the connection. The Gemini SDK's
+  abortSignal is client-side only, so there is no guarantee that a generation
+  already under way stops, or goes unbilled, at the provider.
+- The semaphore queue has no length limit. The rate limiter thins out arrivals
+  and users who leave drop out of the queue, but many users who all keep waiting
+  will wait longer.
 - Deployed on Render's free tier (Express serves the React build output as well).

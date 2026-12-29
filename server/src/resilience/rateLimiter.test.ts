@@ -63,3 +63,17 @@ test("런타임 설정 변경이 이미 버킷을 가진 key에도 즉시 반영
   assert.equal(limiter.allow("A"), true); // 새 버킷의 1개
   assert.equal(limiter.allow("A"), false); // 바로 소진
 });
+
+test("시계가 뒤로 가도 토큰이 깎이지 않는다", (t) => {
+  // NTP 보정이나 VM 일시 정지 뒤 재동기화로 Date.now()가 과거로 돌아가는 상황
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const bucket = new TokenBucket(3, 1);
+  assert.equal(bucket.tryConsume(), true); // 2개 남음
+
+  t.mock.timers.setTime(1_000_000 - 60_000); // 1분 뒤로
+  assert.equal(bucket.available, 2); // 예전엔 2 + (-60초 × 1개/초) = -58
+  assert.equal(bucket.tryConsume(), true);
+
+  t.mock.timers.setTime(1_000_000 - 58_000); // 그 시점부터 2초 흐름
+  assert.equal(bucket.available, 3); // 다시 정상적으로 회복된다(상한 3)
+});

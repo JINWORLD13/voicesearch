@@ -73,8 +73,9 @@ Results (measured)
 With capacity 5 and refill 2/s, 12 rapid-fire requests from one IP → the first 7
 pass (burst + refill in between), the rest get 429. Other IPs at the same moment
 all pass. Per-user isolation works.
-Five unit tests pin down burst exhaustion, refill over time, the capacity cap,
-key independence, and immediate application of runtime config changes.
+Unit tests pin down burst exhaustion, refill over time, the capacity cap, key
+independence, immediate application of runtime config changes, and a clock that
+moves backwards.
 
 Alternatives & scaling
 In practice, `rate-limiter-flexible` (swappable memory/Redis/Postgres backends)
@@ -274,9 +275,9 @@ also fail at the process and deployment level. Handled too:
 
 | Variable | Handling |
 |---|---|
-| Client disconnect (tab closed, etc.) | detected via res 'close' → stop consuming the stream, never write to a dead socket, never cache the truncated partial answer, and count it as aborted (requests.aborted), not success |
+| Client disconnect (tab closed, etc.) | detected via res 'close' → an AbortSignal cancels the queue wait, backoff or external call on the spot and returns the slot, never write to a dead socket, never cache the truncated partial answer, and count it as aborted (requests.aborted), not success |
 | Process crash | uncaughtException/unhandledRejection logged (last-resort safety net) |
-| Deploy restart (SIGTERM) | graceful shutdown: stop accepting, finish in-flight requests, force-exit after 10s |
+| Deploy restart (SIGTERM) | graceful shutdown: stop accepting, finish in-flight requests. Connections still open after the grace period (SHUTDOWN_GRACE_MS, 10s by default) are closed, which cancels their external calls ([server/src/shutdown.ts](../server/src/shutdown.ts)) |
 | Health check | /api/health for load balancers / deploy platforms to probe liveness |
 | Oversized payloads | 16kb body limit (questions are ~200 chars) |
 | CORS | production allows only FRONTEND_URL; open in local dev |
@@ -285,11 +286,22 @@ also fail at the process and deployment level. Handled too:
 The disconnect handling matters most. If a user closes the tab mid-search, an
 unaware server keeps calling the external AI and then errors writing to a dead
 socket. Under load, those zombie tasks pile up and waste resources. The res
-'close' event catches this and stops the generation.
+'close' event catches this and cancels everything the request had started.
 
-Limitation: a timeout rejects the promise but does not cancel the in-flight
-external call itself (no AbortController wired into the SDKs). The call briefly
-keeps consuming resources after the timeout. Next on the list.
+The first version only set a flag and checked it when the next chunk arrived. Until
+then, work for a user who had left carried on: it waited in the queue, started a
+real external call when its turn came, and held a slot for the 5–7 seconds to the
+first chunk. Now an AbortSignal travels route → Guard → SDK and ends the request at
+whatever stage it is in. An integration test (app.test.ts) covers 12 clients, 8
+running and 4 queued: when all of them leave, both counts go to zero.
+
+Shutdown, measured with the fake LLM and a 3s grace period: SIGTERM mid-answer → the
+answer is sent to the end, exit code 0. An answer that outlasts the grace period →
+closed at 3.05s, counted as aborted, exit 0. No requests → 0.02s.
+
+Limitation: cancellation reaches only our side of the connection. The Gemini SDK's
+abortSignal is client-side, so generation and billing at the provider may continue.
+The semaphore queue has no length limit.
 
 ## Can it take a crowd? — the honest answer
 
@@ -357,8 +369,8 @@ infrastructure level is the right call."
 
 ## Limitations and next
 
-- The timeout covers only opening the stream. An idle timeout for tokens
-  trickling too slowly mid-stream is a next step.
+- Opening a stream and the gap between chunks each have a limit, but the answer as
+  a whole does not. A stream that keeps trickling, however slowly, is not cut.
 - Graceful degradation is manual (injected). It could escalate automatically
   from semaphore queue length or circuit state.
 - Metrics are in-memory, single-instance by assumption. Multiple instances mean

@@ -280,14 +280,17 @@ callStream()이 세마포어를 재시도 바깥에 둠 — 아래 참고). 재�
 ```ts
 const RETRYABLE = new Set([429, 500, 502, 503, 504]); // 일시 오류만 재시도
 
-call<T>(fn: () => Promise<T>): Promise<T> {
+call<T>(fn: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
   return this.breaker.run(() =>            // 1) 서킷: 계속 죽는 API는 호출 없이 즉시 실패
     withRetry(                             // 2) 재시도: 일시 오류만 0.5s→1s→2s 백오프
       () => this.semaphore.run(            // 3) 세마포어: API별 동시 실행 상한(Bulkhead)
-        () => withTimeout(fn(), this.opts.timeoutMs, this.opts.label) // 4) 타임아웃
+        () => this.attempt(fn, signal),    // 4) 타임아웃
+          // (넘기거나 취소되면 fn에 준 신호가 켜져 SDK가 실제 요청을 끊음)
+        signal                             //    대기 중 취소되면 줄에서 빠짐
       ),
       this.opts.label,
-      this.retryDelays
+      this.retryDelays,
+      signal
     )
   );
 }
@@ -334,7 +337,7 @@ if (blob) {
 - LLM: Gemini `gemini-3.6-flash`(기본) 또는 OpenAI, 무료 티어로 동작
 - 음성 입력: Web Speech API (브라우저 내장)
 - 음성 출력: ElevenLabs TTS + speechSynthesis 폴백
-- 회복탄력성: Rate Limiter / Circuit Breaker / Bulkhead / 캐시 직접 구현 (유닛 테스트 35개, node:test)
+- 회복탄력성: Rate Limiter / Circuit Breaker / Bulkhead / 캐시 직접 구현 (취소·종료·HTTP 통합 테스트까지 서버 81개 + 웹 15개, node:test)
 - 로깅·관측: pino 구조화 로그 + 인메모리 메트릭(p50/p95/p99) + 실시간 대시보드
 - 부하 테스트: 자체 SSE 스크립트 + k6
 

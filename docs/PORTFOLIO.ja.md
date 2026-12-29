@@ -280,14 +280,17 @@ server/src/resilience/guard.ts — すべての外部API呼び出し(gemini, exa
 ```ts
 const RETRYABLE = new Set([429, 500, 502, 503, 504]); // 一時的エラーだけ再試行
 
-call<T>(fn: () => Promise<T>): Promise<T> {
+call<T>(fn: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
   return this.breaker.run(() =>            // 1) サーキット: 死んだAPIは呼び出さず即時失敗
     withRetry(                             // 2) 再試行: 一時的エラーだけ 0.5s→1s→2s バックオフ
       () => this.semaphore.run(            // 3) セマフォ: APIごとの同時実行上限(Bulkhead)
-        () => withTimeout(fn(), this.opts.timeoutMs, this.opts.label) // 4) タイムアウト
+        () => this.attempt(fn, signal),    // 4) タイムアウト
+          // (超過・中断時はfnに渡した信号が発火し、SDKが実際のリクエストを切る)
+        signal                             //    待機中に中断されたら列から抜ける
       ),
       this.opts.label,
-      this.retryDelays
+      this.retryDelays,
+      signal
     )
   );
 }
@@ -332,7 +335,7 @@ if (blob) {
 - LLM: Gemini `gemini-3.6-flash`(デフォルト)または OpenAI、無料ティアで動作
 - 音声入力: Web Speech API (ブラウザ内蔵)
 - 音声出力: ElevenLabs TTS + speechSynthesisフォールバック
-- レジリエンス: Rate Limiter / Circuit Breaker / Bulkhead / キャッシュを自作 (ユニットテスト35個、node:test)
+- レジリエンス: Rate Limiter / Circuit Breaker / Bulkhead / キャッシュを自作 (中断・終了・HTTP統合テストまでサーバー81個 + ウェブ15個、node:test)
 - ロギング・可観測性: pino構造化ログ + インメモリメトリクス(p50/p95/p99) + リアルタイムダッシュボード
 - 負荷テスト: 自作SSEスクリプト + k6
 

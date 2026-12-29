@@ -291,14 +291,17 @@ so the user learns the cause.
 ```ts
 const RETRYABLE = new Set([429, 500, 502, 503, 504]); // retry transient errors only
 
-call<T>(fn: () => Promise<T>): Promise<T> {
+call<T>(fn: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
   return this.breaker.run(() =>            // 1) circuit: a dead API fails fast, no call made
     withRetry(                             // 2) retry: transient errors only, 0.5s→1s→2s backoff
       () => this.semaphore.run(            // 3) semaphore: per-API concurrency cap (bulkhead)
-        () => withTimeout(fn(), this.opts.timeoutMs, this.opts.label) // 4) timeout
+        () => this.attempt(fn, signal),    // 4) timeout
+          // (on timeout or abort, the signal passed to fn fires and the SDK drops the request)
+        signal                             //    an abort while queued leaves the queue
       ),
       this.opts.label,
-      this.retryDelays
+      this.retryDelays,
+      signal
     )
   );
 }
@@ -346,7 +349,7 @@ if (blob) {
 - LLM: Gemini `gemini-3.6-flash` (default) or OpenAI — runs on free tiers
 - Voice input: Web Speech API (built into the browser)
 - Voice output: ElevenLabs TTS + speechSynthesis fallback
-- Resilience: hand-rolled Rate Limiter / Circuit Breaker / Bulkhead / cache (35 unit tests, node:test)
+- Resilience: hand-rolled Rate Limiter / Circuit Breaker / Bulkhead / cache (81 server + 15 web tests including cancellation, shutdown and HTTP integration, node:test)
 - Logging & observability: pino structured logs + in-memory metrics (p50/p95/p99) + live dashboard
 - Load testing: custom SSE script + k6
 
